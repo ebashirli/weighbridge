@@ -1,0 +1,930 @@
+"""Extract quarry ticket numbers and weighbridge check data from scanned PDFs.
+
+Usage:
+    python weighbridge.py [INPUT_DIR] [--out OUTPUT_DIR] [--workers N]
+    python weighbridge.py train [INPUT_DIR]
+    python weighbridge.py split [--results RESULTS_XLSX]
+
+Folder rules:
+    * Folders named "only bills": every page is a weighbridge check.
+    * Any other folder: odd pages (1, 3, 5, ...) are quarry tickets and each
+      is followed by its weighbridge check on the next (even) page. Every PDF
+      in such a folder must have an even page count; the script waits until
+      the user fixes the files that do not.
+
+Ticket numbers are printed in red. They are isolated by colour, split into
+single digits and recognised with a nearest-neighbour model built by the
+`train` command (digit_templates.npz). Without a model, Tesseract is used.
+"""
+
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import re
+import sys
+from collections import Counter
+from concurrent.futures import ProcessPoolExecutor
+from itertools import product
+from pathlib import Path
+
+import numpy as np
+import pymupdf
+import pytesseract
+from openpyxl import Workbook
+from openpyxl.styles import Font, PatternFill
+from PIL import Image, ImageFilter, ImageOps
+
+# --------------------------------------------------------------------------
+# Configuration
+# --------------------------------------------------------------------------
+docs = r"C:\Users\elvin.bashirli.CVHRTHHTLBY\Desktop\Elvin\weighbridge"
+SCRIPT_DIR = Path(__file__).resolve().parent
+DEFAULT_OUTPUT_DIR = Path(docs)
+DEFAULT_INPUT_DIR = DEFAULT_OUTPUT_DIR / "scans"
+MODEL_PATH = SCRIPT_DIR / "digit_templates.npz"
+TESSERACT_CMD = r"C:\Program Files\Tesseract-OCR\tesseract.exe"
+BILLS_ONLY_FOLDER = "only bills"
+
+DPI = 300
+MAX_WEIGHT_KG = 150_000          # anything above is treated as an OCR error
+MIN_WEIGHT_KG = 1_000
+DIGIT_SIZE = (21, 28)            # (w, h) of a normalised digit glyph
+UNCERTAIN_SIMILARITY = 0.80      # below this a ticket digit is flagged
+
+pytesseract.pytesseract.tesseract_cmd = TESSERACT_CMD
+
+
+# --------------------------------------------------------------------------
+# Rendering helpers
+# --------------------------------------------------------------------------
+def render_rgb(page: pymupdf.Page) -> Image.Image:
+    pix = page.get_pixmap(dpi=DPI, colorspace=pymupdf.csRGB)
+    return Image.frombytes("RGB", (pix.width, pix.height), pix.samples)
+
+
+def render_gray(page: pymupdf.Page) -> Image.Image:
+    pix = page.get_pixmap(dpi=DPI, colorspace=pymupdf.csGRAY)
+    return Image.frombytes("L", (pix.width, pix.height), pix.samples)
+
+
+def runs(mask: np.ndarray, max_gap: int) -> list[tuple[int, int]]:
+    """Group the True indices of a 1-D mask into (start, end) runs."""
+    idx = np.nonzero(mask)[0]
+    if not len(idx):
+        return []
+    out, start, prev = [], idx[0], idx[0]
+    for k in idx[1:]:
+        if k - prev > max_gap:
+            out.append((start, prev))
+            start = k
+        prev = k
+    out.append((start, prev))
+    return out
+
+
+# --------------------------------------------------------------------------
+# Quarry ticket: red number
+# --------------------------------------------------------------------------
+def red_map(img: Image.Image) -> np.ndarray:
+    """Per-pixel 'red ink' strength (0 = not red). Pink paper and blue/purple
+    pen are rejected by requiring a red hue and a saturation above paper level."""
+    hsv = np.asarray(img.convert("HSV")).astype(np.int16)
+    h, s, v = hsv[..., 0], hsv[..., 1], hsv[..., 2]
+    red_hue = (h >= 215) | (h <= 20)
+    # Paper colour: on pink paper the background itself has a red hue with
+    # saturation ~80, so the ink threshold must be higher than on other papers.
+    paper = (s > 25) & (v > 150)
+    pink_paper = False
+    if paper.mean() > 0.10:
+        ph = int(np.median(h[paper]))
+        pink_paper = ph >= 215 or ph <= 10
+    floor = 85 if pink_paper else 50
+    return np.where(red_hue & (v >= 90), np.clip(s - floor, 0, None), 0)
+
+
+def locate_number(rm: np.ndarray) -> np.ndarray | None:
+    """Crop of the red-strength map around the printed ticket number."""
+    mask = rm > 12
+    best = None
+    for top, bottom in runs(mask.sum(1) >= 8, 6):
+        if not 25 <= bottom - top <= 200:
+            continue
+        band = mask[top:bottom + 1]
+        for left, right in runs(band.sum(0) > 0, 60):
+            if right - left <= 80:
+                continue
+            score = band[:, left:right + 1].sum()
+            if best is None or score > best[0]:
+                best = (score, top, bottom, left, right)
+    if best is None:
+        return None
+    _, top, bottom, left, right = best
+    return rm[max(top - 15, 0):bottom + 15, max(left - 20, 0):right + 20]
+
+
+def segment_digits(crop: np.ndarray) -> list[np.ndarray]:
+    mask = crop > 12
+    spans = [(l, r) for l, r in runs(mask.sum(0) > 0, 3)
+             if r - l >= 4 and mask[:, l:r + 1].sum() >= 40]
+    if not spans:
+        return []
+    # A faint digit can break into a wide piece and a sliver: join them back.
+    med_w = np.median([r - l + 1 for l, r in spans])
+    merged = [spans[0]]
+    for l, r in spans[1:]:
+        pl, pr = merged[-1]
+        if (min(pr - pl + 1, r - l + 1) < 0.35 * med_w) and (r - pl + 1) <= 1.3 * med_w:
+            merged[-1] = (pl, r)
+        else:
+            merged.append((l, r))
+    glyphs = []
+    for left, right in merged:
+        rows = np.nonzero(mask[:, left:right + 1].any(1))[0]
+        glyphs.append(crop[rows.min():rows.max() + 1, left:right + 1])
+    med = np.median([g.shape[0] for g in glyphs])
+    return [g for g in glyphs if abs(g.shape[0] - med) <= 0.25 * med]
+
+
+def glyph_feature(glyph: np.ndarray) -> np.ndarray:
+    """Normalised glyph vector. Narrow glyphs (the digit 1) are centred in a
+    box instead of being stretched, so they keep their shape."""
+    scaled = np.clip(glyph.astype(np.int32) * 255 // max(int(glyph.max()), 1), 0, 255)
+    h, w = scaled.shape
+    box_w = max(w, int(round(h * DIGIT_SIZE[0] / DIGIT_SIZE[1])))
+    box = np.zeros((h, box_w), np.uint8)
+    x = (box_w - w) // 2
+    box[:, x:x + w] = scaled
+    img = Image.fromarray(box).resize(DIGIT_SIZE, Image.BILINEAR)
+    v = np.asarray(img, float).ravel()
+    v -= v.mean()
+    n = np.linalg.norm(v)
+    return v / n if n else v
+
+
+class DigitModel:
+    def __init__(self, features: np.ndarray, labels: np.ndarray):
+        self.features, self.labels = features, labels
+
+    @classmethod
+    def load(cls) -> "DigitModel | None":
+        if not MODEL_PATH.exists():
+            return None
+        data = np.load(MODEL_PATH)
+        return cls(data["features"], data["labels"])
+
+    def save(self) -> None:
+        np.savez_compressed(MODEL_PATH, features=self.features, labels=self.labels)
+
+    def classify(self, glyphs: list[np.ndarray]) -> tuple[str, float]:
+        text, sims = "", []
+        for g in glyphs:
+            sim = self.features @ glyph_feature(g)
+            votes = Counter()
+            for k in np.argsort(sim)[-3:]:      # 3 nearest, similarity-weighted
+                votes[int(self.labels[k])] += float(sim[k])
+            text += str(votes.most_common(1)[0][0])
+            sims.append(float(sim.max()))
+        return text, (min(sims) if sims else 0.0)
+
+
+def tesseract_number(crop: np.ndarray) -> str:
+    scaled = np.clip(crop.astype(np.int32) * 255 // max(int(crop.max()), 1), 0, 255)
+    img = ImageOps.expand(Image.fromarray((255 - scaled).astype(np.uint8)), 30, fill=255)
+    txt = pytesseract.image_to_string(
+        img, config="--psm 7 -c tessedit_char_whitelist=0123456789")
+    return re.sub(r"\D", "", txt)
+
+
+def page_orientation(img: Image.Image) -> int | None:
+    """0 or 180 when Tesseract's orientation detection is confident, else None."""
+    try:
+        osd = pytesseract.image_to_osd(img, config="--psm 0")
+    except pytesseract.TesseractError:
+        return None
+    rotate = re.search(r"Rotate:\s*(\d+)", osd)
+    conf = re.search(r"Orientation confidence:\s*([\d.]+)", osd)
+    if rotate and conf and float(conf.group(1)) >= 1.5 and rotate.group(1) in ("0", "180"):
+        return int(rotate.group(1))
+    return None
+
+
+def ticket_glyphs(page: pymupdf.Page) -> tuple[np.ndarray | None, list[np.ndarray], int | None]:
+    """Red number crop, its digit glyphs (upright when the page is detected as
+    upside down) and the detected orientation."""
+    img = render_rgb(page)
+    crop = locate_number(red_map(img))
+    if crop is None:
+        return None, [], None
+    orientation = page_orientation(render_gray(page))
+    if orientation == 180:
+        crop = np.rot90(crop, 2)
+    return crop, segment_digits(crop), orientation
+
+
+def read_ticket(page: pymupdf.Page, model: DigitModel | None) -> tuple[str, str]:
+    """Returns (ticket number, note)."""
+    crop, glyphs, orientation = ticket_glyphs(page)
+    if crop is None or not glyphs:
+        return "", "Ticket No not found"
+    if model is None:
+        num = tesseract_number(crop)
+        return num, "" if num else "Ticket No not read"
+    num, sim = model.classify(glyphs)
+    if orientation is None:
+        # Orientation unknown: try upside down too; it must clearly win
+        # (0s look the same both ways).
+        flipped = model.classify([np.rot90(g, 2) for g in reversed(glyphs)])
+        if flipped[1] > sim + 0.05:
+            num, sim = flipped
+    note = "" if sim >= UNCERTAIN_SIMILARITY else "Ticket No uncertain"
+    return num, note
+
+
+# --------------------------------------------------------------------------
+# Weighbridge check
+# --------------------------------------------------------------------------
+def check_variants(gray: Image.Image):
+    """Image variants that suit the dark (format 1) and faint (format 2) prints."""
+    g = np.asarray(gray).astype(np.float32)
+    for lo, hi in ((200, 250), (170, 240)):
+        s = np.clip((g - lo) / (hi - lo) * 255, 0, 255).astype(np.uint8)
+        yield Image.fromarray(s).filter(ImageFilter.MedianFilter(3))
+    yield gray
+
+
+def weight_candidates(raw: str) -> list[tuple[int, float]]:
+    """Possible weights from an OCR'd digit string. Leading junk digits (dot
+    leaders read as digits) are handled by also offering shorter suffixes."""
+    digits = re.sub(r"\D", "", raw)
+    out = []
+    for k in range(len(digits)):
+        part = digits[k:]
+        if len(part) < 3:
+            break
+        val = int(part)
+        if MIN_WEIGHT_KG <= val <= MAX_WEIGHT_KG:
+            out.append((val, 1.0 if k == 0 else 0.4))
+    return out
+
+
+DIGIT_LOOKALIKES = str.maketrans("LIl|iOoDQSsBZ", "1111100005582")
+
+
+def parse_check_text(text: str) -> dict[str, list]:
+    t = text.upper().replace("İ", "I").replace("Ş", "S")
+    found: dict[str, list] = {"kayit": [], "irs": [], "t1": [], "t2": [], "net": []}
+
+    for m in re.finditer(r"KAYIT\s*N\S*\s*(\d{4,6})", t):
+        found["kayit"].append(m.group(1))
+    for m in re.finditer(r"F[I1L]?[S$]\s*N[O0]\s*\W*\s*(\d{4,6})", t):
+        found["kayit"].append(m.group(1))
+
+    for line in t.splitlines():
+        m = re.search(r"R[SG]A[LI1]\w*", line)
+        if m and "KANTAR" not in line:
+            # The value is the first real token after the label. Skip "NO",
+            # dot leaders and the 1-char remains of the ':' separator.
+            for tok in line[m.end():].split():
+                tok = tok.split(":")[-1].strip("|()[]¢;,'\"«»")
+                if len(tok) <= 1 or re.fullmatch(r"[\W_]*|N[O0]G?\W*|[.\w]*\.{2,}\w?", tok):
+                    continue
+                tok = tok.translate(DIGIT_LOOKALIKES)
+                if re.fullmatch(r"\d{2,7}", tok):
+                    found["irs"].append(tok)
+                break
+
+        # "1.TARTIM" / "2.Tartı" (OCR may garble the word); skip KANTAR, TARIHI.
+        for m in re.finditer(r"(\S?)\s*[.,]?\s*(?<!KAN)TA[RT](?!IH)\w*(.*?)(?:K\s*[GQ9A]\b|$)", line):
+            if not re.search(r"\d{3}", m.group(2)):
+                continue
+            which = "t2" if "2" in m.group(1) else "t1"
+            val = m.group(2).split(":")[-1]
+            found[which].extend(weight_candidates(val))
+
+        m = re.search(r"\b(?:N[EI]T|HET)\w*(.*?)(?:K\s*[GQ9A]\b|$)", line)
+        if m:
+            found["net"].extend(weight_candidates(m.group(1).split(":")[-1]))
+    return found
+
+
+def choose_weights(c1: Counter, c2: Counter, cn: Counter):
+    """Pick (tare1, tare2, net) preferring a combination where |t1 - t2| = net."""
+    def top(c, n=6):
+        return [v for v, _ in c.most_common(n)]
+    best = None
+    for a, b, n in product(top(c1), top(c2), top(cn)):
+        if abs(a - b) == n:
+            score = c1[a] + c2[b] + cn[n]
+            if best is None or score > best[0]:
+                best = (score, a, b, n)
+    if best:
+        return best[1], best[2], best[3], True
+    # The "1"/"2" before TARTI is sometimes lost; pool both tares and retry.
+    pool = c1 + c2
+    for a, b, n in product(top(pool, 8), top(pool, 8), top(cn)):
+        if a != b and abs(a - b) == n:
+            score = pool[a] + pool[b] + cn[n] + (c1[a] > c1[b]) * 0.1
+            if best is None or score > best[0]:
+                best = (score, a, b, n)
+    if best:
+        return best[1], best[2], best[3], True
+    pick = lambda c: c.most_common(1)[0][0] if c else None
+    return pick(c1), pick(c2), pick(cn), False
+
+
+MAX_ROW_H = 75
+
+
+def split_rows(profile: np.ndarray, top: int, bottom: int) -> list[tuple[int, int]]:
+    """Split a block of touching text rows at the emptiest scan line."""
+    if bottom - top <= MAX_ROW_H:
+        return [(top, bottom)]
+    lo, hi = top + 20, bottom - 20
+    cut = lo + int(np.argmin(profile[lo:hi]))
+    return split_rows(profile, top, cut) + split_rows(profile, cut + 1, bottom)
+
+
+def ocr_digits(img: Image.Image) -> str:
+    return pytesseract.image_to_string(
+        ImageOps.expand(img, 20, fill=255),
+        config="--psm 7 -c tessedit_char_whitelist=0123456789.kg").strip()
+
+
+def read_rows(gray: Image.Image) -> tuple[str, dict[str, list]]:
+    """OCR each printed text row separately (much better on the faint format,
+    where whole-page OCR loses rows). Also reads the value next to the TARTI /
+    NET labels, and the Irsaliye value left of 1.TARTI, as digit-only crops."""
+    g = np.asarray(gray).astype(np.float32)
+    s = np.clip((g - 200) / 50 * 255, 0, 255).astype(np.uint8)
+    dark = s < 140
+    width = dark.shape[1]
+    dark[:, :int(width * 0.06)] = False          # sprocket-hole margins
+    dark[:, int(width * 0.90):] = False
+    profile = dark.sum(1)
+    rows: list[tuple[Image.Image, str]] = []
+    for top, bottom in runs(profile > 15, 6):
+        if bottom - top < 18:
+            continue
+        for a, b in split_rows(profile, top, bottom):
+            if b - a < 18:
+                continue
+            row = Image.fromarray(s[max(a - 8, 0):b + 8]).filter(ImageFilter.MedianFilter(3))
+            rows.append((row, pytesseract.image_to_string(
+                ImageOps.expand(row, 20, fill=255), config="--psm 7").strip()))
+    text = "\n".join(t for _, t in rows)
+    extra: dict[str, list] = {"kayit": [], "irs": [], "t1": [], "t2": [], "net": []}
+
+    net_rows = [k for k, (_, t) in enumerate(rows)
+                if re.search(r"(?i)\b(n[ei]t|het)\w*\W+.*\d", t)]
+    if not net_rows:
+        return text, extra
+    n = net_rows[-1]
+    faint_format = re.search(r"(?i)navegia|f[il1][s$]\s*n[o0]", text)
+    # Row order: format 1 = 2.TARTIM, 1.TARTIM, NET; faint format = 1.Tarti, 2.Tarti, Net.
+    order = (("t1", n - 2), ("t2", n - 1)) if faint_format else (("t2", n - 2), ("t1", n - 1))
+    targets = [("net", n)] + [(key, k) for key, k in order if k >= 0]
+
+    anchors = {key: _label_box(rows[k][0], net=(key == "net")) for key, k in targets}
+    found = [b for b in anchors.values() if b]
+    if not found:
+        return text, extra
+    col_x0 = int(np.median([b[0] for b in found]))
+    col_x1 = int(np.median([b[1] for b in found]))
+    for key, k in targets:
+        row = rows[k][0]
+        x0, x1 = anchors[key] or (col_x0, col_x1)
+        val = ocr_digits(row.crop((x1, 0, min(x1 + int(row.width * 0.2), row.width), row.height)))
+        extra[key].extend(weight_candidates(val.split("k")[0]))
+        if faint_format and key == "t1":       # Irsaliye is on the same row, left side
+            left = ocr_digits(row.crop((max(x0 - int(row.width * 0.22), 0), 0,
+                                        max(x0 - 5, 1), row.height)))
+            groups = re.findall(r"\d{3,7}", left.split(".")[-1])
+            if groups:
+                extra["irs"].append(groups[-1])
+    return text, extra
+
+
+def _label_box(row: Image.Image, net: bool) -> tuple[int, int] | None:
+    """x-range of the TARTI / NET label in a row image, if OCR can find it."""
+    d = pytesseract.image_to_data(ImageOps.expand(row, 20, fill=255), config="--psm 7",
+                                  output_type=pytesseract.Output.DICT)
+    for k, word in enumerate(d["text"]):
+        u = word.upper()
+        x0 = d["left"][k] - 20
+        hit = (re.match(r"^\W*(N[EI]T|HET)", u) if net
+               else re.search(r"(?<!KAN)TA[RT](?!IH)", u) and x0 > row.width * 0.3)
+        if hit:
+            return x0, x0 + d["width"][k]
+    return None
+
+
+def read_check(page: pymupdf.Page) -> dict:
+    gray = render_gray(page)
+    kayit, irs, t1, t2, net = Counter(), Counter(), Counter(), Counter(), Counter()
+    texts = [pytesseract.image_to_string(img, config="--psm 6") for img in check_variants(gray)]
+    row_text, row_extra = read_rows(gray)
+    texts.append(row_text)
+    for f in [parse_check_text(t) for t in texts] + [row_extra]:
+        kayit.update(f["kayit"])
+        irs.update(f["irs"])
+        for counter, key in ((t1, "t1"), (t2, "t2"), (net, "net")):
+            for val, w in f[key]:
+                counter[val] += w
+    a, b, n, consistent = choose_weights(t1, t2, net)
+    return {
+        "kayit": kayit.most_common(1)[0][0] if kayit else "",
+        "irs": irs.most_common(1)[0][0] if irs else "",
+        "irs_candidates": set(irs),
+        "t1": a, "t2": b, "net": n,
+        "net_ok": consistent,
+    }
+
+
+# --------------------------------------------------------------------------
+# Job processing
+# --------------------------------------------------------------------------
+_MODEL: DigitModel | None = None
+
+
+def _init_worker():
+    global _MODEL
+    pytesseract.pytesseract.tesseract_cmd = TESSERACT_CMD
+    _MODEL = DigitModel.load()
+
+
+def strip_zeros(s: str) -> str:
+    return s.lstrip("0") or ("0" if s else "")
+
+
+def process_job(job: dict) -> dict:
+    doc = pymupdf.open(job["path"])
+    row = {k: job[k] for k in ("folder", "file", "ticket_page", "check_page")}
+    notes = []
+
+    row["ticket_no"] = ""
+    if job["ticket_page"]:
+        num, note = read_ticket(doc[job["ticket_page"] - 1], _MODEL)
+        row["ticket_no"] = num
+        if note:
+            notes.append(note)
+    elif job["expects_ticket"]:
+        notes.append("No ticket for this check")
+
+    row.update(kayit="", irs="", t1=None, t2=None, net=None, net_ok=True)
+    if job["check_page"]:
+        chk = read_check(doc[job["check_page"] - 1])
+        # Tie-break only: if one of the Irsaliye readings equals the ticket
+        # number, prefer it. A genuinely different Irsaliye No never produces
+        # the ticket number, so real mismatches are still reported.
+        ticket = strip_zeros(row["ticket_no"])
+        for cand in chk.pop("irs_candidates"):
+            if ticket and strip_zeros(cand) == ticket:
+                chk["irs"] = cand
+        row.update(chk)
+        missing = [name for name, key in (("Kayit No", "kayit"), ("Irsaliye No", "irs"),
+                                          ("Tare 1", "t1"), ("Tare 2", "t2"), ("NET", "net"))
+                   if chk[key] in ("", None)]
+        if len(missing) == 5:
+            notes.append("Page does not look like a check")
+        elif missing:
+            notes.append(", ".join(missing) + " not read")
+        if not chk["net_ok"] and chk["net"] is not None:
+            notes.append("NET check failed")
+    else:
+        notes.append("No check for this ticket")
+
+    if row["ticket_no"] and row["irs"]:
+        row["match"] = strip_zeros(row["ticket_no"]) == strip_zeros(row["irs"])
+    else:
+        row["match"] = None
+    row["note"] = "; ".join(notes)
+    return row
+
+
+def is_bills_only(pdf: Path) -> bool:
+    return pdf.parent.name.lower() == BILLS_ONLY_FOLDER
+
+
+def find_pdfs(input_dir: Path) -> list[Path]:
+    return sorted(input_dir.rglob("*.pdf"), key=lambda p: (str(p.parent).lower(), p.name.lower()))
+
+
+def wait_for_even_page_counts(input_dir: Path) -> list[Path]:
+    while True:
+        pdfs = find_pdfs(input_dir)
+        odd = []
+        for pdf in pdfs:
+            if is_bills_only(pdf):
+                continue
+            with pymupdf.open(pdf) as doc:
+                if len(doc) % 2:
+                    odd.append((pdf, len(doc)))
+        if not odd:
+            return pdfs
+        print("\nThe following files have an odd number of pages (ticket/check pairs are broken):")
+        for pdf, n in odd:
+            print(f"  - {pdf.relative_to(input_dir)}  ({n} pages)")
+        input("Fix these files, then press Enter to check again... ")
+
+
+def build_jobs(pdfs: list[Path], input_dir: Path) -> list[dict]:
+    jobs = []
+    for pdf in pdfs:
+        with pymupdf.open(pdf) as doc:
+            n = len(doc)
+        base = dict(path=str(pdf), file=pdf.name,
+                    folder=str(pdf.parent.relative_to(input_dir)) if pdf.parent != input_dir else ".")
+        if is_bills_only(pdf):
+            for p in range(1, n + 1):
+                jobs.append(dict(base, ticket_page=None, check_page=p, expects_ticket=False))
+        else:
+            for p in range(1, n + 1, 2):
+                jobs.append(dict(base, ticket_page=p, check_page=p + 1 if p + 1 <= n else None,
+                                 expects_ticket=True))
+    return jobs
+
+
+# --------------------------------------------------------------------------
+# Excel output
+# --------------------------------------------------------------------------
+HEADERS = ["Folder", "File", "Ticket Page", "Check Page", "Ticket No", "Kayit No",
+           "Irsaliye No", "Tare 1", "Tare 2", "NET (kg)", "Match", "Note"]
+RED_FILL = PatternFill("solid", fgColor="FFC7CE")
+YELLOW_FILL = PatternFill("solid", fgColor="FFEB9C")
+
+
+RESULTS_SHEET = "Results"
+
+
+def write_excel(rows: list[dict], path: Path) -> None:
+    """Write the Results sheet. If the workbook already exists only that sheet
+    is replaced; other sheets (e.g. Received) are kept."""
+    wb = None
+    if path.exists():
+        from openpyxl import load_workbook
+        while True:
+            try:
+                wb = load_workbook(path)
+                break
+            except PermissionError:
+                input(f"Cannot open {path} (is it open in Excel?). Close it and press Enter... ")
+    if wb is None:
+        wb = Workbook()
+        ws = wb.active
+        ws.title = RESULTS_SHEET
+    else:
+        pos = wb.sheetnames.index(RESULTS_SHEET) if RESULTS_SHEET in wb.sheetnames else 0
+        if RESULTS_SHEET in wb.sheetnames:
+            del wb[RESULTS_SHEET]
+        ws = wb.create_sheet(RESULTS_SHEET, pos)
+        wb.active = pos
+    ws.append(HEADERS)
+    for cell in ws[1]:
+        cell.font = Font(bold=True)
+    for r in rows:
+        match = {True: "YES", False: "NO", None: ""}[r["match"]]
+        ws.append([r["folder"], r["file"], r["ticket_page"], r["check_page"], r["ticket_no"],
+                   r["kayit"], r["irs"], r["t1"], r["t2"], r["net"], match, r["note"]])
+        fill = RED_FILL if r["match"] is False else YELLOW_FILL if "NET check failed" in r["note"] else None
+        if fill:
+            for cell in ws[ws.max_row]:
+                cell.fill = fill
+    for row in ws.iter_rows(min_row=2):
+        for idx in (4, 5, 6):           # keep numbers like 0002869 as text
+            row[idx].number_format = "@"
+    widths = [14, 16, 11, 11, 12, 10, 12, 10, 10, 10, 8, 45]
+    for col, w in zip("ABCDEFGHIJKL", widths):
+        ws.column_dimensions[col].width = w
+    ws.freeze_panes = "A2"
+    ws.auto_filter.ref = ws.dimensions
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    while True:
+        try:
+            wb.save(path)
+            return
+        except PermissionError:
+            input(f"Cannot write {path} (is it open in Excel?). Close it and press Enter... ")
+
+
+# --------------------------------------------------------------------------
+# Commands
+# --------------------------------------------------------------------------
+def run_jobs(jobs: list[dict], workers: int, init=_init_worker, fn=process_job) -> list[dict]:
+    results = [None] * len(jobs)
+    with ProcessPoolExecutor(max_workers=workers, initializer=init) as pool:
+        for k, res in enumerate(pool.map(fn, jobs, chunksize=1)):
+            results[k] = res
+            print(f"\r  {k + 1}/{len(jobs)} pages processed", end="", flush=True)
+    print()
+    return results
+
+
+def cmd_extract(args) -> None:
+    input_dir = Path(args.input_dir).resolve()
+    pdfs = wait_for_even_page_counts(input_dir)
+    if not pdfs:
+        sys.exit(f"No PDF files found in {input_dir}")
+    if not MODEL_PATH.exists():
+        print(f"Warning: {MODEL_PATH.name} not found, ticket numbers are read with Tesseract "
+              f"(less accurate). Run 'python weighbridge.py train' to build it.")
+    jobs = build_jobs(pdfs, input_dir)
+    print(f"{len(pdfs)} PDF files, {len(jobs)} rows to extract")
+    rows = run_jobs(jobs, args.workers)
+
+    yesterday = dt.date.today() - dt.timedelta(days=1)
+    out = Path(args.out) / f"results-{yesterday:%Y-%m-%d}.xlsx"
+    write_excel(rows, out)
+    mism = sum(r["match"] is False for r in rows)
+    netf = sum("NET check failed" in r["note"] for r in rows)
+    print(f"Saved {out}\n  rows: {len(rows)}, ticket/irsaliye mismatches: {mism}, NET check failed: {netf}")
+
+
+def _train_job(job: dict) -> dict:
+    doc = pymupdf.open(job["path"])
+    _, glyphs, _ = ticket_glyphs(doc[job["ticket_page"] - 1])
+    irs = read_check(doc[job["check_page"] - 1])["irs"]
+    return {"glyphs": glyphs, "irs": irs}
+
+
+def cmd_train(args) -> None:
+    """Build digit templates from ticket/check pairs whose check Irsaliye No can
+    label the ticket digits. Inconsistent samples are removed afterwards."""
+    input_dir = Path(args.input_dir).resolve()
+    pdfs = [p for p in wait_for_even_page_counts(input_dir) if not is_bills_only(p)]
+    jobs = [j for j in build_jobs(pdfs, input_dir) if j["check_page"]]
+    print(f"Collecting digits from {len(jobs)} ticket/check pairs")
+    samples = run_jobs(jobs, args.workers, init=None, fn=_train_job)
+
+    feats, labels, groups = [], [], []
+    for gi, s in enumerate(samples):
+        glyphs, irs = s["glyphs"], s["irs"]
+        if not glyphs or not irs or len(irs) > len(glyphs):
+            continue
+        for g, ch in zip(glyphs, irs.zfill(len(glyphs))):
+            feats.append(glyph_feature(g))
+            labels.append(int(ch))
+            groups.append(gi)
+    feats, labels, groups = np.array(feats), np.array(labels), np.array(groups)
+    print(f"{len(feats)} labelled digits from {len(set(groups))} tickets")
+
+    # Drop whole tickets whose digits disagree with the rest (wrong labels).
+    for _ in range(2):
+        keep = np.ones(len(feats), bool)
+        for gi in np.unique(groups):
+            sel = groups == gi
+            other = ~sel
+            pred = labels[other][(feats[sel] @ feats[other].T).argmax(1)]
+            if (pred != labels[sel]).sum() > 1:
+                keep &= ~sel
+        feats, labels, groups = feats[keep], labels[keep], groups[keep]
+    print(f"{len(feats)} digits kept from {len(set(groups))} tickets; "
+          f"per digit: {dict(sorted(Counter(labels.tolist()).items()))}")
+    DigitModel(feats, labels).save()
+    print(f"Saved {MODEL_PATH}")
+
+
+# --------------------------------------------------------------------------
+# split: copy listed checks into one PDF per file name
+# --------------------------------------------------------------------------
+LIST_SHEET = "Received"
+LIST_KAYIT_COL, LIST_FILE_COL = 1, 2       # columns A and B (1-based)
+BILLS_SUBDIR = "bills"
+KAYIT_META_PREFIX = "weighbridge-kayit:"
+COUNT_SUFFIX = re.compile(r"^(.*) - \d+$")
+BAD_FILENAME_CHARS = re.compile(r'[<>:"/\\|?*]')
+
+
+def norm_kayit(value) -> str:
+    if value is None:
+        return ""
+    if isinstance(value, float) and value.is_integer():
+        value = int(value)
+    return str(value).strip()
+
+
+def latest_results_file(out_dir: Path) -> Path | None:
+    dated = []
+    for p in out_dir.glob("results-*.xlsx"):
+        m = re.fullmatch(r"results-(\d{4}-\d{2}-\d{2})\.xlsx", p.name)
+        if m:
+            dated.append((m.group(1), p))
+    return max(dated)[1] if dated else None
+
+
+def read_list(path: Path) -> tuple[list[tuple[int, str, str]], list[str]]:
+    """Return [(excel_row, kayit, file_name)] and a list of problems."""
+    from openpyxl import load_workbook
+    wb = load_workbook(path, read_only=True, data_only=True)
+    if LIST_SHEET not in wb.sheetnames:
+        wb.close()
+        return [], [f'{path.name}: "{LIST_SHEET}" sheet not found']
+    items, problems = [], []
+    for n, row in enumerate(wb[LIST_SHEET].iter_rows(min_row=2, max_col=LIST_FILE_COL, values_only=True), 2):
+        row = tuple(row) + (None,) * (LIST_FILE_COL - len(row))
+        kayit = norm_kayit(row[LIST_KAYIT_COL - 1])
+        name = str(row[LIST_FILE_COL - 1] or "").strip()
+        if not kayit and not name:
+            continue
+        if not kayit or not name:
+            problems.append(f"Received row {n}: Kayit No or file name is empty")
+            continue
+        items.append((n, kayit, name))
+    wb.close()
+    if not items and not problems:
+        problems.append(f'{path.name}: "{LIST_SHEET}" sheet is empty')
+    return items, problems
+
+
+def read_results_index(path: Path) -> tuple[dict[str, list[dict]], list[str]]:
+    """Index result rows by Kayit No; columns are found by header name."""
+    from openpyxl import load_workbook
+    wb = load_workbook(path, read_only=True, data_only=True)
+    if RESULTS_SHEET not in wb.sheetnames:
+        wb.close()
+        return {}, [f'{path.name}: "{RESULTS_SHEET}" sheet not found']
+    rows = wb[RESULTS_SHEET].iter_rows(values_only=True)
+    header = [str(h).strip() if h is not None else "" for h in next(rows, ())]
+    need = ["Folder", "File", "Check Page", "Kayit No"]
+    missing = [h for h in need if h not in header]
+    if missing:
+        wb.close()
+        return {}, [f"{path.name}: column(s) {', '.join(missing)} not found"]
+    col = {h: header.index(h) for h in need}
+    index: dict[str, list[dict]] = {}
+    for row in rows:
+        kayit = norm_kayit(row[col["Kayit No"]]) if len(row) > col["Kayit No"] else ""
+        if not kayit:
+            continue
+        index.setdefault(kayit, []).append({
+            "folder": row[col["Folder"]], "file": row[col["File"]], "page": row[col["Check Page"]]})
+    wb.close()
+    return index, []
+
+
+def bills_base_name(pdf: Path) -> str:
+    m = COUNT_SUFFIX.match(pdf.stem)
+    return m.group(1) if m else pdf.stem
+
+
+def existing_bills(bills_dir: Path) -> tuple[dict[str, Path], list[str]]:
+    found: dict[str, list[Path]] = {}
+    for p in sorted(bills_dir.glob("*.pdf")):
+        found.setdefault(bills_base_name(p), []).append(p)
+    problems = [f"Several files for \"{base}\" in {bills_dir}: " + ", ".join(p.name for p in ps)
+                for base, ps in found.items() if len(ps) > 1]
+    return {b: ps[0] for b, ps in found.items()}, problems
+
+
+def check_split_inputs(results_path: Path, input_dir: Path, bills_dir: Path):
+    """Validate everything before touching any PDF. Returns (plan, problems).
+    The list comes from the Received sheet and is matched against the Results
+    sheet of the same workbook only."""
+    items, problems = read_list(results_path)
+    index, res_problems = read_results_index(results_path)
+    problems += res_problems
+    _, bill_problems = existing_bills(bills_dir)
+    problems += bill_problems
+    plan = []
+    if res_problems:
+        return plan, problems
+    for n, kayit, name in items:
+        hits = index.get(kayit, [])
+        if not hits:
+            problems.append(f"Received row {n}: Kayit {kayit} not found in the Results sheet")
+        elif len(hits) > 1:
+            where = ", ".join(f"{h['file']} p.{h['page']}" for h in hits)
+            problems.append(f"Received row {n}: Kayit {kayit} found more than once in the Results sheet ({where})")
+        else:
+            h = hits[0]
+            src = input_dir / str(h["folder"]) / str(h["file"])
+            try:
+                page = int(h["page"])
+            except (TypeError, ValueError):
+                problems.append(f"Received row {n}: Kayit {kayit} has no check page in results")
+                continue
+            if not src.exists():
+                problems.append(f"Received row {n}: Kayit {kayit}: source file {src} not found")
+                continue
+            plan.append({"kayit": kayit, "name": BAD_FILENAME_CHARS.sub("_", name), "src": src, "page": page})
+    return plan, problems
+
+
+def read_kayit_meta(doc: pymupdf.Document) -> list[str]:
+    kw = (doc.metadata or {}).get("keywords") or ""
+    if kw.startswith(KAYIT_META_PREFIX):
+        return [k for k in kw[len(KAYIT_META_PREFIX):].split(",") if k]
+    return []
+
+
+def save_pdf(doc: pymupdf.Document, path: Path) -> None:
+    tmp = path.with_suffix(".tmp")
+    doc.save(tmp, garbage=3, deflate=True)
+    doc.close()
+    while True:
+        try:
+            tmp.replace(path)
+            return
+        except PermissionError:
+            input(f"Cannot write {path} (is it open?). Close it and press Enter... ")
+
+
+def cmd_split(args) -> None:
+    out_dir = Path(args.out).resolve()
+    input_dir = Path(args.input_dir).resolve()
+    bills_dir = out_dir / BILLS_SUBDIR
+    bills_dir.mkdir(parents=True, exist_ok=True)
+
+    while True:
+        results_path = Path(args.results).resolve() if args.results else latest_results_file(out_dir)
+        problems = []
+        if results_path is None or not results_path.exists():
+            problems.append(f"No results-YYYY-MM-DD.xlsx file found in {out_dir}")
+        if not problems:
+            print(f"Results: {results_path}")
+            plan, problems = check_split_inputs(results_path, input_dir, bills_dir)
+        if not problems:
+            break
+        print(f"\n{len(problems)} problem(s) must be fixed before any PDF is changed:")
+        for p in problems:
+            print("  " + p)
+        input("Fix them, save the files and press Enter to check again... ")
+
+    existing, _ = existing_bills(bills_dir)
+    by_name: dict[str, list[dict]] = {}
+    for item in plan:                       # keeps list order within each file
+        by_name.setdefault(item["name"], []).append(item)
+
+    sources: dict[Path, pymupdf.Document] = {}
+    report = []
+    for name, items in by_name.items():
+        path = existing.get(name)
+        doc = pymupdf.open(path) if path else pymupdf.open()
+        done = read_kayit_meta(doc)
+        added = skipped = 0
+        for it in items:
+            if it["kayit"] in done:
+                print(f"  Kayit {it['kayit']}: already in \"{name}\", skipped")
+                skipped += 1
+                continue
+            src = sources.get(it["src"]) or sources.setdefault(it["src"], pymupdf.open(it["src"]))
+            doc.insert_pdf(src, from_page=it["page"] - 1, to_page=it["page"] - 1)
+            done.append(it["kayit"])
+            added += 1
+        if added:
+            meta = dict(doc.metadata or {})
+            meta["keywords"] = KAYIT_META_PREFIX + ",".join(done)
+            doc.set_metadata(meta)
+            target = path or bills_dir / f"{name}.pdf"
+            save_pdf(doc, target)
+        else:
+            doc.close()
+        report.append((name, added, skipped))
+    for d in sources.values():
+        d.close()
+
+    # Final pass: put the page count at the end of every file name.
+    for base, path in existing_bills(bills_dir)[0].items():
+        with pymupdf.open(path) as d:
+            count = d.page_count
+        target = bills_dir / f"{base} - {count}.pdf"
+        if target != path:
+            while True:
+                try:
+                    path.rename(target)
+                    break
+                except PermissionError:
+                    input(f"Cannot rename {path.name} (is it open?). Close it and press Enter... ")
+
+    print(f"\nSaved to {bills_dir}")
+    for name, added, skipped in report:
+        extra = f", {skipped} skipped (already in file)" if skipped else ""
+        print(f"  {name}: {added} added{extra}")
+    print(f"Total: {sum(r[1] for r in report)} added, {sum(r[2] for r in report)} skipped")
+
+
+def main() -> None:
+    argv = sys.argv[1:]
+    if argv and argv[0] == "split":
+        ap = argparse.ArgumentParser(prog="weighbridge.py split",
+                                     description="Copy the checks listed in the Received sheet of a results "
+                                                 "workbook into one PDF per file name.")
+        ap.add_argument("--results", help="results xlsx (default: latest results-*.xlsx in --out)")
+        ap.add_argument("--input-dir", default=str(DEFAULT_INPUT_DIR), help="folder with the scanned PDFs")
+        ap.add_argument("--out", default=str(DEFAULT_OUTPUT_DIR), help="output folder (PDFs go to its bills subfolder)")
+        cmd_split(ap.parse_args(argv[1:]))
+        return
+    train = bool(argv) and argv[0] == "train"
+    if train:
+        argv = argv[1:]
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("input_dir", nargs="?", default=str(DEFAULT_INPUT_DIR))
+    ap.add_argument("--out", default=str(DEFAULT_OUTPUT_DIR), help="output folder")
+    ap.add_argument("--workers", type=int, default=max(1, (__import__("os").cpu_count() or 2) - 1))
+    args = ap.parse_args(argv)
+    (cmd_train if train else cmd_extract)(args)
+
+
+if __name__ == "__main__":
+    main()
