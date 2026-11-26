@@ -633,7 +633,7 @@ def cmd_extract(args) -> None:
     print(f"{len(pdfs)} PDF files, {len(jobs)} rows to extract")
     rows = run_jobs(jobs, args.workers)
 
-    yesterday = dt.date.today() - dt.timedelta(days=1)
+    yesterday = dt.date.today() - dt.timedelta(days=2)
     out = Path(args.out) / f"results-{yesterday:%Y-%m-%d}.xlsx"
     write_excel(rows, out)
     mism = sum(r["match"] is False for r in rows)
@@ -641,45 +641,119 @@ def cmd_extract(args) -> None:
     print(f"Saved {out}\n  rows: {len(rows)}, ticket/irsaliye mismatches: {mism}, NET check failed: {netf}")
 
 
+COMPARE_SUBDIR = "compare"      # corrected results ("... fixed.xlsx") live here
+
+
 def _train_job(job: dict) -> dict:
     doc = pymupdf.open(job["path"])
     _, glyphs, _ = ticket_glyphs(doc[job["ticket_page"] - 1])
-    irs = read_check(doc[job["check_page"] - 1])["irs"]
+    irs = read_check(doc[job["check_page"] - 1])["irs"] if job.get("check_page") else None
     return {"glyphs": glyphs, "irs": irs}
 
 
-def cmd_train(args) -> None:
-    """Build digit templates from ticket/check pairs whose check Irsaliye No can
-    label the ticket digits. Inconsistent samples are removed afterwards."""
-    input_dir = Path(args.input_dir).resolve()
-    pdfs = [p for p in wait_for_even_page_counts(input_dir) if not is_bills_only(p)]
-    jobs = [j for j in build_jobs(pdfs, input_dir) if j["check_page"]]
-    print(f"Collecting digits from {len(jobs)} ticket/check pairs")
-    samples = run_jobs(jobs, args.workers, init=None, fn=_train_job)
+def _digits_of(value) -> str:
+    if value is None:
+        return ""
+    if isinstance(value, float) and value.is_integer():
+        value = int(value)
+    s = str(value).strip()
+    return s if s.isdigit() else ""
 
-    feats, labels, groups = [], [], []
-    for gi, s in enumerate(samples):
-        glyphs, irs = s["glyphs"], s["irs"]
-        if not glyphs or not irs or len(irs) > len(glyphs):
+
+def corrected_ticket_jobs(input_dir: Path) -> list[dict]:
+    """Tickets whose number the user corrected by hand: every xlsx in
+    <input_dir>/compare with "fixed" in its name, Results sheet, columns
+    Folder, File, Ticket Page and Ticket No. The scans come from input_dir."""
+    from openpyxl import load_workbook
+    jobs, missing = [], set()
+    for xlsx in sorted((input_dir / COMPARE_SUBDIR).glob("*.xlsx")):
+        if xlsx.name.startswith("~$") or "fixed" not in xlsx.name.lower():
             continue
-        for g, ch in zip(glyphs, irs.zfill(len(glyphs))):
-            feats.append(glyph_feature(g))
-            labels.append(int(ch))
-            groups.append(gi)
-    feats, labels, groups = np.array(feats), np.array(labels), np.array(groups)
-    print(f"{len(feats)} labelled digits from {len(set(groups))} tickets")
+        wb = load_workbook(xlsx, read_only=True, data_only=True)
+        if RESULTS_SHEET not in wb.sheetnames:
+            print(f"  {xlsx.name}: no {RESULTS_SHEET} sheet, skipped")
+            wb.close()
+            continue
+        rows = wb[RESULTS_SHEET].iter_rows(values_only=True)
+        header = [str(h).strip() if h is not None else "" for h in next(rows, ())]
+        need = ["Folder", "File", "Ticket Page", "Ticket No"]
+        if any(h not in header for h in need):
+            print(f"  {xlsx.name}: columns {', '.join(need)} not all found, skipped")
+            wb.close()
+            continue
+        col = {h: header.index(h) for h in need}
+        n = 0
+        for row in rows:
+            if len(row) <= max(col.values()):
+                continue
+            truth = _digits_of(row[col["Ticket No"]])
+            page = row[col["Ticket Page"]]
+            if not truth or not isinstance(page, (int, float)):
+                continue
+            pdf = input_dir / str(row[col["Folder"]]) / str(row[col["File"]])
+            if not pdf.exists():
+                missing.add(str(pdf))
+                continue
+            jobs.append(dict(path=str(pdf), ticket_page=int(page), check_page=None, truth=truth))
+            n += 1
+        wb.close()
+        print(f"  {xlsx.name}: {n} corrected tickets")
+    for m in sorted(missing):
+        print(f"  Scan not found, its rows skipped: {m}")
+    return jobs
 
-    # Drop whole tickets whose digits disagree with the rest (wrong labels).
+
+def cmd_train(args) -> None:
+    """Build digit templates from two sources:
+    * tickets corrected by hand (input_dir/compare/*fixed*.xlsx) - exact labels;
+    * other ticket/check pairs, labelled by the check's Irsaliye No. These
+      labels can be wrong, so inconsistent tickets are removed afterwards."""
+    input_dir = Path(args.input_dir).resolve()
+    print(f"Reading corrected results from {input_dir / COMPARE_SUBDIR}")
+    gt_jobs = corrected_ticket_jobs(input_dir)
+    gt_keys = {(j["path"], j["ticket_page"]) for j in gt_jobs}
+
+    pdfs = [p for p in wait_for_even_page_counts(input_dir) if not is_bills_only(p)]
+    auto_jobs = [j for j in build_jobs(pdfs, input_dir)
+                 if j["check_page"] and (j["path"], j["ticket_page"]) not in gt_keys]
+    print(f"Collecting digits from {len(gt_jobs)} corrected tickets "
+          f"and {len(auto_jobs)} other ticket/check pairs")
+    samples = run_jobs(gt_jobs + auto_jobs, args.workers, init=None, fn=_train_job)
+
+    def labelled(sample_list, label_key):
+        feats, labels, groups = [], [], []
+        for gi, (s, label) in enumerate(zip(sample_list, label_key)):
+            glyphs = s["glyphs"]
+            if not glyphs or not label or len(label.lstrip("0")) > len(glyphs):
+                continue
+            for g, ch in zip(glyphs, label.zfill(len(glyphs))[-len(glyphs):]):
+                feats.append(glyph_feature(g))
+                labels.append(int(ch))
+                groups.append(gi)
+        return np.array(feats).reshape(-1, DIGIT_SIZE[0] * DIGIT_SIZE[1]), np.array(labels, int), np.array(groups, int)
+
+    gt_f, gt_l, gt_g = labelled(samples[:len(gt_jobs)], [j["truth"] for j in gt_jobs])
+    au_f, au_l, au_g = labelled(samples[len(gt_jobs):], [s["irs"] for s in samples[len(gt_jobs):]])
+    print(f"{len(gt_f)} digits from {len(set(gt_g.tolist()))} corrected tickets, "
+          f"{len(au_f)} digits from {len(set(au_g.tolist()))} other tickets")
+
+    # Drop whole auto-labelled tickets whose digits disagree with the rest.
     for _ in range(2):
-        keep = np.ones(len(feats), bool)
-        for gi in np.unique(groups):
-            sel = groups == gi
-            other = ~sel
-            pred = labels[other][(feats[sel] @ feats[other].T).argmax(1)]
-            if (pred != labels[sel]).sum() > 1:
+        if not len(au_f):
+            break
+        keep = np.ones(len(au_f), bool)
+        for gi in np.unique(au_g):
+            sel = au_g == gi
+            ref_f = np.vstack([gt_f, au_f[~sel]])
+            ref_l = np.concatenate([gt_l, au_l[~sel]])
+            pred = ref_l[(au_f[sel] @ ref_f.T).argmax(1)]
+            if (pred != au_l[sel]).sum() > 1:
                 keep &= ~sel
-        feats, labels, groups = feats[keep], labels[keep], groups[keep]
-    print(f"{len(feats)} digits kept from {len(set(groups))} tickets; "
+        au_f, au_l, au_g = au_f[keep], au_l[keep], au_g[keep]
+
+    feats = np.vstack([gt_f, au_f])
+    labels = np.concatenate([gt_l, au_l])
+    print(f"{len(feats)} digits kept ({len(gt_f)} corrected, {len(au_f)} auto); "
           f"per digit: {dict(sorted(Counter(labels.tolist()).items()))}")
     DigitModel(feats, labels).save()
     print(f"Saved {MODEL_PATH}")
