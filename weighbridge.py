@@ -692,7 +692,7 @@ LIST_SHEET = "Received"
 LIST_KAYIT_COL, LIST_FILE_COL = 1, 2       # columns A and B (1-based)
 BILLS_SUBDIR = "bills"
 KAYIT_META_PREFIX = "weighbridge-kayit:"
-COUNT_SUFFIX = re.compile(r"^(.*) - \d+$")
+BASE_META_PREFIX = "weighbridge-name:"
 BAD_FILENAME_CHARS = re.compile(r'[<>:"/\\|?*]')
 
 
@@ -764,8 +764,17 @@ def read_results_index(path: Path) -> tuple[dict[str, list[dict]], list[str]]:
 
 
 def bills_base_name(pdf: Path) -> str:
-    m = COUNT_SUFFIX.match(pdf.stem)
-    return m.group(1) if m else pdf.stem
+    """The name from the Received sheet, stored in the PDF metadata when the
+    file was saved. Files without it are taken under their full name, so a
+    trailing number such as a date is never mistaken for the page count."""
+    try:
+        with pymupdf.open(pdf) as d:
+            subject = (d.metadata or {}).get("subject") or ""
+    except Exception:
+        subject = ""
+    if subject.startswith(BASE_META_PREFIX) and subject[len(BASE_META_PREFIX):]:
+        return subject[len(BASE_META_PREFIX):]
+    return pdf.stem
 
 
 def existing_bills(bills_dir: Path) -> tuple[dict[str, Path], list[str]]:
@@ -859,6 +868,7 @@ def cmd_split(args) -> None:
     sources: dict[Path, pymupdf.Document] = {}
     report = []
     for name, items in by_name.items():
+        print(name)
         path = existing.get(name)
         doc = pymupdf.open(path) if path else pymupdf.open()
         done = read_kayit_meta(doc)
@@ -875,6 +885,7 @@ def cmd_split(args) -> None:
         if added:
             meta = dict(doc.metadata or {})
             meta["keywords"] = KAYIT_META_PREFIX + ",".join(done)
+            meta["subject"] = BASE_META_PREFIX + name
             doc.set_metadata(meta)
             target = path or bills_dir / f"{name}.pdf"
             save_pdf(doc, target)
