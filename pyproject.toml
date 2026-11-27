@@ -1,0 +1,24 @@
+[project]
+name = "weighbridge"
+version = "0.1.0"
+description = "Add your description here"
+readme = "README.md"
+authors = [
+    { name = "Elvin Bashirli", email = "ebashirli@gmail.com" }
+]
+requires-python = ">=3.13"
+dependencies = [
+    "numpy>=2.5.5",
+    "openpyxl>=3.1.5",
+    "pillow>=13.0.0",
+    "pymupdf>=2.2",
+    "pytesseract>=0.3.13",
+]
+
+[project.scripts]
+weighbridge = "weighbridge:main"
+main = "weighbridge:main"
+
+[build-system]
+requires = ["uv_build>=0.13.9,<0.14.0"]
+build-backend = "uv_build"
