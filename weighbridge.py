@@ -3,7 +3,7 @@
 Usage:
     python weighbridge.py [INPUT_DIR] [--out OUTPUT_DIR] [--workers N]
     python weighbridge.py train [INPUT_DIR]
-    python weighbridge.py split [--results RESULTS_XLSX]
+    python weighbridge.py split [--results WORKBOOK]   (default: check-split.xlsx)
 
 Folder rules:
     * Folders named "only bills": every page is a weighbridge check.
@@ -555,6 +555,59 @@ YELLOW_FILL = PatternFill("solid", fgColor="FFEB9C")
 
 
 RESULTS_SHEET = "Results"
+SPLIT_WORKBOOK = "check-split.xlsx"      # split reads its list from this file
+# Pulls the checked columns of check-split.xlsx next to the results (spills).
+M1_FORMULA = ('=_xlfn.LET(_xlpm.x,INDIRECT("\'[check-split.xlsx]Results\'!$O1:$AF"&COUNTA($A:$A)),'
+              'IF(_xlpm.x=0,"",_xlpm.x))')
+
+_DA_METADATA = (
+    '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n'
+    '<metadata xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" '
+    'xmlns:xda="http://schemas.microsoft.com/office/spreadsheetml/2017/dynamicarray">'
+    '<metadataTypes count="1"><metadataType name="XLDAPR" minSupportedVersion="120000" copy="1" '
+    'pasteAll="1" pasteValues="1" merge="1" splitFirst="1" rowColShift="1" clearFormats="1" '
+    'clearComments="1" assign="1" coerce="1" cellMeta="1"/></metadataTypes>'
+    '<futureMetadata name="XLDAPR" count="1"><bk><extLst>'
+    '<ext uri="{bdbb8cdc-fa1e-496e-a857-3c3f30c029c3}">'
+    '<xda:dynamicArrayProperties fDynamic="1" fCollapsed="0"/></ext></extLst></bk></futureMetadata>'
+    '<cellMetadata count="1"><bk><rc t="1" v="0"/></bk></cellMetadata></metadata>')
+
+
+def _make_dynamic_array(path: Path, sheet: str, cell: str) -> None:
+    """openpyxl writes array formulas the old (Ctrl+Shift+Enter) way. Mark the
+    cell as a dynamic array so Excel spills it like a typed-in formula."""
+    import zipfile
+    with zipfile.ZipFile(path) as z:
+        files = {n: z.read(n) for n in z.namelist()}
+    wbxml = files["xl/workbook.xml"].decode("utf-8")
+    rels = files["xl/_rels/workbook.xml.rels"].decode("utf-8")
+    m = re.search(r'<sheet [^>]*name="%s"[^>]*r:id="([^"]+)"' % re.escape(sheet), wbxml)
+    if not m:
+        return
+    t = re.search(r'<Relationship [^>]*Id="%s"[^>]*Target="([^"]+)"' % m.group(1), rels) or \
+        re.search(r'<Relationship [^>]*Target="([^"]+)"[^>]*Id="%s"' % m.group(1), rels)
+    target = t.group(1).lstrip("/")
+    sheet_part = target if target.startswith("xl/") else "xl/" + target
+    xml = files[sheet_part].decode("utf-8")
+    xml = re.sub(r'<c r="%s"(?![^>]*\bcm=)([^>]*)>' % cell, r'<c r="%s" cm="1"\1>' % cell, xml, count=1)
+    files[sheet_part] = xml.encode("utf-8")
+    files["xl/metadata.xml"] = _DA_METADATA.encode("utf-8")
+    if "sheetMetadata" not in rels:
+        rels = rels.replace("</Relationships>",
+                            '<Relationship Id="rIdDynArr" Type="http://schemas.openxmlformats.org/'
+                            'officeDocument/2006/relationships/sheetMetadata" Target="metadata.xml"/>'
+                            "</Relationships>")
+        files["xl/_rels/workbook.xml.rels"] = rels.encode("utf-8")
+    ct = files["[Content_Types].xml"].decode("utf-8")
+    if "/xl/metadata.xml" not in ct:
+        ct = ct.replace("</Types>", '<Override PartName="/xl/metadata.xml" ContentType="application/'
+                                    'vnd.openxmlformats-officedocument.spreadsheetml.sheetMetadata+xml"/></Types>')
+        files["[Content_Types].xml"] = ct.encode("utf-8")
+    tmp = path.with_suffix(".tmp")
+    with zipfile.ZipFile(tmp, "w", zipfile.ZIP_DEFLATED) as z:
+        for name, data in files.items():
+            z.writestr(name, data)
+    tmp.replace(path)
 
 
 def write_excel(rows: list[dict], path: Path) -> None:
@@ -597,12 +650,15 @@ def write_excel(rows: list[dict], path: Path) -> None:
     for col, w in zip("ABCDEFGHIJKL", widths):
         ws.column_dimensions[col].width = w
     ws.freeze_panes = "A2"
-    ws.auto_filter.ref = ws.dimensions
+    ws.auto_filter.ref = f"A1:L{ws.max_row}"
+    from openpyxl.worksheet.formula import ArrayFormula
+    ws["M1"] = ArrayFormula("M1", M1_FORMULA)
 
     path.parent.mkdir(parents=True, exist_ok=True)
     while True:
         try:
             wb.save(path)
+            _make_dynamic_array(path, RESULTS_SHEET, "M1")
             return
         except PermissionError:
             input(f"Cannot write {path} (is it open in Excel?). Close it and press Enter... ")
@@ -778,15 +834,6 @@ def norm_kayit(value) -> str:
     return str(value).strip()
 
 
-def latest_results_file(out_dir: Path) -> Path | None:
-    dated = []
-    for p in out_dir.glob("results-*.xlsx"):
-        m = re.fullmatch(r"results-(\d{4}-\d{2}-\d{2})\.xlsx", p.name)
-        if m:
-            dated.append((m.group(1), p))
-    return max(dated)[1] if dated else None
-
-
 def read_list(path: Path) -> tuple[list[tuple[int, str, str]], list[str]]:
     """Return [(excel_row, kayit, file_name)] and a list of problems."""
     from openpyxl import load_workbook
@@ -821,16 +868,23 @@ def read_results_index(path: Path) -> tuple[dict[str, list[dict]], list[str]]:
     rows = wb[RESULTS_SHEET].iter_rows(values_only=True)
     header = [str(h).strip() if h is not None else "" for h in next(rows, ())]
     need = ["Folder", "File", "Check Page", "Kayit No"]
-    missing = [h for h in need if h not in header]
-    if missing:
+    # A header cell left empty (e.g. filled by a formula) falls back to the
+    # column where this script writes it.
+    col = {h: header.index(h) if h in header else HEADERS.index(h) for h in need}
+    taken = [h for h in need if h not in header and col[h] < len(header) and header[col[h]]]
+    if taken:
         wb.close()
-        return {}, [f"{path.name}: column(s) {', '.join(missing)} not found"]
-    col = {h: header.index(h) for h in need}
+        return {}, [f"{path.name}: column(s) {', '.join(taken)} not found"]
     index: dict[str, list[dict]] = {}
+    empty = 0
     for row in rows:
         kayit = norm_kayit(row[col["Kayit No"]]) if len(row) > col["Kayit No"] else ""
         if not kayit:
+            empty += 1
+            if empty > 1000:            # far past the data
+                break
             continue
+        empty = 0
         index.setdefault(kayit, []).append({
             "folder": row[col["Folder"]], "file": row[col["File"]], "page": row[col["Check Page"]]})
     wb.close()
@@ -920,10 +974,10 @@ def cmd_split(args) -> None:
     bills_dir.mkdir(parents=True, exist_ok=True)
 
     while True:
-        results_path = Path(args.results).resolve() if args.results else latest_results_file(out_dir)
+        results_path = Path(args.results).resolve() if args.results else out_dir / SPLIT_WORKBOOK
         problems = []
-        if results_path is None or not results_path.exists():
-            problems.append(f"No results-YYYY-MM-DD.xlsx file found in {out_dir}")
+        if not results_path.exists():
+            problems.append(f"{results_path} not found")
         if not problems:
             print(f"Results: {results_path}")
             plan, problems = check_split_inputs(results_path, input_dir, bills_dir)
@@ -995,7 +1049,7 @@ def main() -> None:
         ap = argparse.ArgumentParser(prog="weighbridge.py split",
                                      description="Copy the checks listed in the Received sheet of a results "
                                                  "workbook into one PDF per file name.")
-        ap.add_argument("--results", help="results xlsx (default: latest results-*.xlsx in --out)")
+        ap.add_argument("--results", help=f"workbook with Results and Received sheets (default: {SPLIT_WORKBOOK} in --out)")
         ap.add_argument("--input-dir", default=str(DEFAULT_INPUT_DIR), help="folder with the scanned PDFs")
         ap.add_argument("--out", default=str(DEFAULT_OUTPUT_DIR), help="output folder (PDFs go to its bills subfolder)")
         cmd_split(ap.parse_args(argv[1:]))
