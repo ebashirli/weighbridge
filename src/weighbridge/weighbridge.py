@@ -1043,26 +1043,46 @@ def cmd_split(args) -> None:
     print(f"Total: {sum(r[1] for r in report)} added, {sum(r[2] for r in report)} skipped")
 
 
-def main() -> None:
-    argv = sys.argv[1:]
-    if argv and argv[0] == "split":
-        ap = argparse.ArgumentParser(prog="weighbridge.py split",
-                                     description="Copy the checks listed in the Received sheet of a results "
-                                                 "workbook into one PDF per file name.")
-        ap.add_argument("--results", help=f"workbook with Results and Received sheets (default: {SPLIT_WORKBOOK} in --out)")
-        ap.add_argument("--input-dir", default=str(DEFAULT_INPUT_DIR), help="folder with the scanned PDFs")
-        ap.add_argument("--out", default=str(DEFAULT_OUTPUT_DIR), help="output folder (PDFs go to its bills subfolder)")
-        cmd_split(ap.parse_args(argv[1:]))
-        return
-    train = bool(argv) and argv[0] == "train"
-    if train:
-        argv = argv[1:]
-    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+def _parse_split(argv: list[str], prog: str) -> argparse.Namespace:
+    ap = argparse.ArgumentParser(prog=prog,
+                                 description="Copy the checks listed in the Received sheet of a results "
+                                             "workbook into one PDF per file name.")
+    ap.add_argument("--results", help=f"workbook with Results and Received sheets (default: {SPLIT_WORKBOOK} in --out)")
+    ap.add_argument("--input-dir", default=str(DEFAULT_INPUT_DIR), help="folder with the scanned PDFs")
+    ap.add_argument("--out", default=str(DEFAULT_OUTPUT_DIR), help="output folder (PDFs go to its bills subfolder)")
+    return ap.parse_args(argv)
+
+
+def _parse_extract(argv: list[str], prog: str | None = None) -> argparse.Namespace:
+    ap = argparse.ArgumentParser(prog=prog, description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("input_dir", nargs="?", default=str(DEFAULT_INPUT_DIR))
     ap.add_argument("--out", default=str(DEFAULT_OUTPUT_DIR), help="output folder")
     ap.add_argument("--workers", type=int, default=max(1, (__import__("os").cpu_count() or 2) - 1))
-    args = ap.parse_args(argv)
-    (cmd_train if train else cmd_extract)(args)
+    return ap.parse_args(argv)
+
+
+def read_main(argv: list[str] | None = None) -> None:
+    """Entry point for `uv run read`: extract ticket/check data from the scanned PDFs."""
+    cmd_extract(_parse_extract(sys.argv[1:] if argv is None else argv, prog="read"))
+
+
+def train_main(argv: list[str] | None = None) -> None:
+    """Entry point for `uv run train`: build the digit recognition model."""
+    cmd_train(_parse_extract(sys.argv[1:] if argv is None else argv, prog="train"))
+
+
+def split_main(argv: list[str] | None = None) -> None:
+    """Entry point for `uv run split`: copy the received checks into per-name PDFs."""
+    cmd_split(_parse_split(sys.argv[1:] if argv is None else argv, prog="split"))
+
+
+def main(argv: list[str] | None = None) -> None:
+    argv = sys.argv[1:] if argv is None else argv
+    commands = {"read": read_main, "train": train_main, "split": split_main}
+    if argv and argv[0] in commands:
+        commands[argv[0]](argv[1:])
+    else:
+        read_main(argv)
 
 
 if __name__ == "__main__":

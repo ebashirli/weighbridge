@@ -1,5 +1,3 @@
-from . import weighbridge
+from .weighbridge import main, read_main, split_main, train_main
 
-
-def main() -> None:
-    weighbridge.main()
+__all__ = ["main", "read_main", "split_main", "train_main"]
