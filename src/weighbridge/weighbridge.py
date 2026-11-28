@@ -1,9 +1,11 @@
-"""Extract quarry ticket numbers and weighbridge check data from scanned PDFs.
+r"""Extract quarry ticket numbers and weighbridge check data from scanned PDFs.
 
 Usage:
-    python weighbridge.py [INPUT_DIR] [--out OUTPUT_DIR] [--workers N]
-    python weighbridge.py train [INPUT_DIR]
-    python weighbridge.py split [--results WORKBOOK]   (default: check-split.xlsx)
+    uv run read  [INPUT_DIR] [--out OUTPUT_DIR] [--workers N]
+    uv run train [INPUT_DIR]
+    uv run split [--results WORKBOOK]   (default: check-split.xlsx)
+
+Default folders: Documents\weighbridge (output), Documents\weighbridge\scans (input).
 
 Folder rules:
     * Folders named "only bills": every page is a weighbridge check.
@@ -21,7 +23,9 @@ from __future__ import annotations
 
 import argparse
 import datetime as dt
+import os
 import re
+import shutil
 import sys
 from collections import Counter
 from concurrent.futures import ProcessPoolExecutor
@@ -38,12 +42,35 @@ from PIL import Image, ImageFilter, ImageOps
 # --------------------------------------------------------------------------
 # Configuration
 # --------------------------------------------------------------------------
-docs = r"C:\Users\elvin.bashirli.CVHRTHHTLBY\Desktop\Elvin\weighbridge"
+def _documents_dir() -> Path:
+    """The user's real Documents folder (follows OneDrive / folder redirection on Windows)."""
+    if sys.platform == "win32":
+        import ctypes
+        from ctypes import wintypes
+        buf = ctypes.create_unicode_buffer(wintypes.MAX_PATH)
+        # CSIDL_PERSONAL = 5 (My Documents), SHGFP_TYPE_CURRENT = 0
+        if ctypes.windll.shell32.SHGetFolderPathW(None, 5, None, 0, buf) == 0 and buf.value:
+            return Path(buf.value)
+    return Path.home() / "Documents"
+
+
+def _find_tesseract() -> str | None:
+    """Tesseract on PATH, else the default Windows install locations."""
+    found = shutil.which("tesseract")
+    if found:
+        return found
+    for base in (os.environ.get("ProgramFiles"), os.environ.get("ProgramFiles(x86)"),
+                 os.environ.get("LOCALAPPDATA") and str(Path(os.environ["LOCALAPPDATA"]) / "Programs")):
+        if base and (exe := Path(base) / "Tesseract-OCR" / "tesseract.exe").exists():
+            return str(exe)
+    return None
+
+
 SCRIPT_DIR = Path(__file__).resolve().parent
-DEFAULT_OUTPUT_DIR = Path(docs)
+DEFAULT_OUTPUT_DIR = _documents_dir() / "weighbridge"
 DEFAULT_INPUT_DIR = DEFAULT_OUTPUT_DIR / "scans"
 MODEL_PATH = SCRIPT_DIR / "digit_templates.npz"
-TESSERACT_CMD = r"C:\Program Files\Tesseract-OCR\tesseract.exe"
+TESSERACT_CMD = _find_tesseract()
 BILLS_ONLY_FOLDER = "only bills"
 
 DPI = 300
@@ -52,7 +79,15 @@ MIN_WEIGHT_KG = 1_000
 DIGIT_SIZE = (21, 28)            # (w, h) of a normalised digit glyph
 UNCERTAIN_SIMILARITY = 0.80      # below this a ticket digit is flagged
 
-pytesseract.pytesseract.tesseract_cmd = TESSERACT_CMD
+if TESSERACT_CMD:
+    pytesseract.pytesseract.tesseract_cmd = TESSERACT_CMD
+
+
+def require_tesseract() -> None:
+    if not TESSERACT_CMD:
+        sys.exit("Tesseract OCR was not found.\n"
+                 "Install it from https://github.com/UB-Mannheim/tesseract/wiki "
+                 "(default location C:\\Program Files\\Tesseract-OCR) or add tesseract.exe to PATH.")
 
 
 # --------------------------------------------------------------------------
@@ -449,7 +484,8 @@ _MODEL: DigitModel | None = None
 
 def _init_worker():
     global _MODEL
-    pytesseract.pytesseract.tesseract_cmd = TESSERACT_CMD
+    if TESSERACT_CMD:
+        pytesseract.pytesseract.tesseract_cmd = TESSERACT_CMD
     _MODEL = DigitModel.load()
 
 
@@ -1063,11 +1099,13 @@ def _parse_extract(argv: list[str], prog: str | None = None) -> argparse.Namespa
 
 def read_main(argv: list[str] | None = None) -> None:
     """Entry point for `uv run read`: extract ticket/check data from the scanned PDFs."""
+    require_tesseract()
     cmd_extract(_parse_extract(sys.argv[1:] if argv is None else argv, prog="read"))
 
 
 def train_main(argv: list[str] | None = None) -> None:
     """Entry point for `uv run train`: build the digit recognition model."""
+    require_tesseract()
     cmd_train(_parse_extract(sys.argv[1:] if argv is None else argv, prog="train"))
 
 
