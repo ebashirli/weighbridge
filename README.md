@@ -20,7 +20,7 @@ from scanned PDFs into an Excel workbook, and splits received checks into one PD
 
    ```powershell
    cd $HOME
-   git clone <repository-url> weighbridge
+   git clone https://github.com/ebashirli/weighbridge.git weighbridge
    cd weighbridge
    uv sync
    ```
