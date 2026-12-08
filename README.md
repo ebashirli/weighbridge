@@ -36,6 +36,7 @@ from scanned PDFs into an Excel workbook, and splits received checks into one PD
 |-------------|--------------|
 | `read.bat`  | Reads every PDF in `Documents\weighbridge\scans` and writes `results-YYYY-MM-DD.xlsx` to `Documents\weighbridge`. |
 | `split.bat` | Copies the checks listed in the *Received* sheet of `check-split.xlsx` into `Documents\weighbridge\bills`, one PDF per name. |
+| `merge.bat` | Asks for a folder, joins daily PDFs `<name> - YYYYMMDD - <pages>.pdf` with the same name into `<name> - <first>-<last> - <total pages>.pdf` and moves the daily files to its `daily` subfolder. Running again appends new daily files. |
 | `train.bat` | Rebuilds the digit model `src/weighbridge/digit_templates.npz` (maintainer only; commit the result). |
 
 The window stays open when the program ends — if something goes wrong, the error is shown there.
