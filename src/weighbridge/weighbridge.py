@@ -648,7 +648,7 @@ def _make_dynamic_array(path: Path, sheet: str, cell: str) -> None:
 
 def write_excel(rows: list[dict], path: Path) -> None:
     """Write the Results sheet. If the workbook already exists only that sheet
-    is replaced; other sheets (e.g. Received) are kept."""
+    is replaced; other sheets (e.g. daily, mapping) are kept."""
     wb = None
     if path.exists():
         from openpyxl import load_workbook
@@ -854,8 +854,40 @@ def cmd_train(args) -> None:
 # --------------------------------------------------------------------------
 # split: copy listed checks into one PDF per file name
 # --------------------------------------------------------------------------
-LIST_SHEET = "Received"
-LIST_KAYIT_COL, LIST_FILE_COL = 1, 2       # columns A and B (1-based)
+LIST_SHEET = "daily"                      # the list of received checks, in check-split.xlsx
+LIST_COLUMNS = {                          # key -> header text (matched loosely, see _norm)
+    "kayit": "Kayıt no",
+    "date": "Tk. Date",
+    "material": "Material",
+    "supplier": "Company",                # header is "Company (Supplier)"
+    "transport": "Transportation",
+    "loading": "Loading Point",
+}
+OWN_TRANSPORT = "CEVAHİR"                 # Transportation value written as "Cevahir"
+OWN_TRANSPORT_NAME, OTHER_TRANSPORT_NAME = "Cevahir", "Dis Nakliye"
+
+# Supplier + Loading Point -> Firma and Yer (place) parts of the file name.
+# Read from a "mapping" sheet in check-split.xlsx, or else from mapping.xlsx
+# next to it. An empty Firma means: no PDF for these rows (they are skipped);
+# an empty Yer is left out of the name.
+MAPPING_SHEET = "mapping"
+MAPPING_WORKBOOK = "mapping.xlsx"
+MAPPING_HEADERS = ["Supplier", "Loading Point", "Firma", "Yer", "Note"]
+DEFAULT_MAPPING = [
+    ("AL MUHİB", "AJDABIA", "Al Muhib", "Ajdabia", ""),
+    ("CEVAHİR", "AJDABIA", "Al Muhib", "Ajdabia Konkasor", "separate unit rate"),
+    ("AL MUHİB", "CEVAHİR NAVEGİA", "Al Muhib_1", "", ""),
+    ("ALDOLIA COMPANY", "AJDABIA", "Aldolia Company", "Ajdabia", ""),
+    ("ALRAAYID", "SULTAN BORROWPIT", "Alraayid", "Sultan", ""),
+    ("ALRAAYID", "ASAD LIBYA", "Alraayid - Libya Esed Sirketi", "Alabyar", ""),
+    ("ALRAAYID", "SALABAT ALJIBAL BORROWPIT", "Alraayid - Salabat Aljibal", "Alabyar", ""),
+    ("ALRAAYID", "ZILITNI OCAGI", "Alraayid - Zilitni Ocagi", "Alabyar", ""),
+    ("EL BANAN", "ALABYAR BORROWPIT", "El Banan", "Alabyar", ""),
+    ("CEVAHİR", "GANFUDA", "", "", "Cement / Rebar / Admixture: no PDF"),
+    ("CEVAHİR", "BRP CIMENTO SILOLARI", "", "", "Cement: no PDF"),
+    ("HADAVAT ESSIGA", "HADAVAT ESSIGA", "", "", "Cement: no PDF"),
+    ("EL HABIR", "EL HABIR", "", "", "Admixture: no PDF"),
+]
 BILLS_SUBDIR = "bills"
 KAYIT_META_PREFIX = "weighbridge-kayit:"
 BASE_META_PREFIX = "weighbridge-name:"
@@ -870,28 +902,157 @@ def norm_kayit(value) -> str:
     return str(value).strip()
 
 
-def read_list(path: Path) -> tuple[list[tuple[int, str, str]], list[str]]:
-    """Return [(excel_row, kayit, file_name)] and a list of problems."""
+def _norm(value) -> str:
+    """Loose text key: no accents/dotted İ, case-insensitive, single spaces."""
+    import unicodedata
+    s = unicodedata.normalize("NFKD", str(value or "").replace("ı", "i"))
+    s = "".join(ch for ch in s if not unicodedata.combining(ch))
+    return " ".join(s.casefold().split())
+
+
+def _find_columns(header: tuple, wanted: dict[str, str]) -> tuple[dict[str, int], list[str]]:
+    """Column index for each wanted header; a cell matches when it starts with the header text."""
+    cells = [_norm(h) for h in header]
+    cols, missing = {}, []
+    for key, title in wanted.items():
+        t = _norm(title)
+        idx = next((i for i, c in enumerate(cells) if c == t), None)
+        if idx is None:
+            idx = next((i for i, c in enumerate(cells) if c.startswith(t)), None)
+        if idx is None:
+            missing.append(title)
+        else:
+            cols[key] = idx
+    return cols, missing
+
+
+def write_default_mapping(path: Path) -> None:
+    from openpyxl import Workbook
+    from openpyxl.worksheet.table import Table, TableStyleInfo
+    wb = Workbook()
+    ws = wb.active
+    ws.title = MAPPING_SHEET
+    ws.append(MAPPING_HEADERS)
+    for row in DEFAULT_MAPPING:
+        ws.append(list(row))
+    for cell in ws[1]:
+        cell.font = Font(bold=True)
+    for col, width in zip("ABCDE", (22, 30, 34, 22, 40)):
+        ws.column_dimensions[col].width = width
+    ws.freeze_panes = "A2"
+    table = Table(displayName="mapping", ref=f"A1:E{ws.max_row}")
+    table.tableStyleInfo = TableStyleInfo(name="TableStyleMedium2", showRowStripes=True)
+    ws.add_table(table)
+    wb.save(path)
+
+
+def read_mapping(results_path: Path) -> tuple[dict[tuple[str, str], tuple[str, str]], str, list[str]]:
+    """(Supplier, Loading Point) -> (Firma, Yer), where it was read from, problems.
+    The "mapping" sheet of the results workbook wins over mapping.xlsx; when
+    neither exists mapping.xlsx is created with the known pairs."""
     from openpyxl import load_workbook
+    src = None
+    for path in (results_path, results_path.parent / MAPPING_WORKBOOK):
+        if not path.exists():
+            continue
+        wb = load_workbook(path, read_only=True, data_only=True)
+        if MAPPING_SHEET in wb.sheetnames:
+            src = (path, wb)
+            break
+        wb.close()
+    if src is None:
+        new = results_path.parent / MAPPING_WORKBOOK
+        if new.exists():
+            return {}, str(new), [f'{new.name}: "{MAPPING_SHEET}" sheet not found']
+        write_default_mapping(new)
+        print(f"Created {new} with the known Supplier / Loading Point pairs")
+        src = (new, load_workbook(new, read_only=True, data_only=True))
+
+    path, wb = src
+    where = f'{path.name} / "{MAPPING_SHEET}"'
+    rows = wb[MAPPING_SHEET].iter_rows(values_only=True)
+    cols, missing = _find_columns(next(rows, ()), {"supplier": "Supplier", "loading": "Loading Point",
+                                                   "firma": "Firma", "yer": "Yer"})
+    if missing:
+        wb.close()
+        return {}, where, [f"{where}: column(s) {', '.join(missing)} not found"]
+    mapping: dict[tuple[str, str], tuple[str, str]] = {}
+    problems = []
+    for n, row in enumerate(rows, 2):
+        get = lambda k: row[cols[k]] if cols[k] < len(row) else None
+        sup, load = _norm(get("supplier")), _norm(get("loading"))
+        value = (str(get("firma") or "").strip(), str(get("yer") or "").strip())
+        if not sup and not load:
+            continue
+        key = (sup, load)
+        if key in mapping and mapping[key] != value:
+            problems.append(f"{where} row {n}: {get('supplier')} / {get('loading')} is listed twice "
+                            f"with different Firma / Yer ({' - '.join(mapping[key])} and {' - '.join(value)})")
+        mapping[key] = value
+    wb.close()
+    return mapping, where, problems
+
+
+def read_list(path: Path) -> tuple[list[tuple[int, str, str]], list[str], list[tuple[int, str, str]]]:
+    """Rows of the daily sheet with the file name built from the mapping.
+    Returns ([(excel_row, kayit, file_name)], problems, [(excel_row, kayit, what)] skipped)."""
+    from openpyxl import load_workbook
+    from openpyxl.utils.datetime import from_excel
+    mapping, map_where, problems = read_mapping(path)
+    if problems and not mapping:            # mapping unreadable: report only that
+        return [], problems, []
     wb = load_workbook(path, read_only=True, data_only=True)
     if LIST_SHEET not in wb.sheetnames:
         wb.close()
-        return [], [f'{path.name}: "{LIST_SHEET}" sheet not found']
-    items, problems = [], []
-    for n, row in enumerate(wb[LIST_SHEET].iter_rows(min_row=2, max_col=LIST_FILE_COL, values_only=True), 2):
-        row = tuple(row) + (None,) * (LIST_FILE_COL - len(row))
-        kayit = norm_kayit(row[LIST_KAYIT_COL - 1])
-        name = str(row[LIST_FILE_COL - 1] or "").strip()
-        if not kayit and not name:
+        return [], problems + [f'{path.name}: "{LIST_SHEET}" sheet not found'], []
+    rows = wb[LIST_SHEET].iter_rows(values_only=True)
+    cols, missing = _find_columns(next(rows, ()), LIST_COLUMNS)
+    if missing:
+        wb.close()
+        return [], problems + [f'{path.name} / "{LIST_SHEET}": column(s) {", ".join(missing)} not found'], []
+
+    items, skipped = [], []
+    unmapped: dict[tuple[str, str], list[int]] = {}
+    for n, row in enumerate(rows, 2):
+        v = {k: (row[i] if i < len(row) else None) for k, i in cols.items()}
+        kayit = norm_kayit(v["kayit"])
+        if not kayit and not v["supplier"] and not v["material"]:
             continue
-        if not kayit or not name:
-            problems.append(f"Received row {n}: Kayit No or file name is empty")
+        label = f'{LIST_SHEET} row {n}'
+        if not kayit:
+            problems.append(f"{label}: Kayıt no is empty")
             continue
-        items.append((n, kayit, name))
+        key = (_norm(v["supplier"]), _norm(v["loading"]))
+        if key not in mapping:
+            unmapped.setdefault((str(v["supplier"] or "").strip(), str(v["loading"] or "").strip()), []).append(n)
+            continue
+        firma, yer = mapping[key]
+        if not firma:
+            skipped.append((n, kayit, f"{v['supplier']} / {v['loading']} / {v['material']}"))
+            continue
+        date = v["date"]
+        if isinstance(date, (int, float)) and not isinstance(date, bool):
+            date = from_excel(date)
+        if not isinstance(date, (dt.date, dt.datetime)):
+            problems.append(f"{label}: Kayit {kayit}: Tk. Date is not a date ({date!r})")
+            continue
+        material = str(v["material"] or "").strip()
+        transport = str(v["transport"] or "").strip()
+        if not material or not transport:
+            problems.append(f"{label}: Kayit {kayit}: Material or Transportation is empty")
+            continue
+        carrier = OWN_TRANSPORT_NAME if _norm(transport) == _norm(OWN_TRANSPORT) else OTHER_TRANSPORT_NAME
+        parts = [firma, carrier, yer, material, f"{date:%Y%m%d}"]
+        items.append((n, kayit, " - ".join(p for p in parts if p)))
     wb.close()
-    if not items and not problems:
+
+    for (sup, load), ns in sorted(unmapped.items()):
+        problems.append(f'Supplier "{sup}" / Loading Point "{load}" is not in {map_where} '
+                        f"({len(ns)} row(s), first: {LIST_SHEET} row {ns[0]}). "
+                        f"Add it there; leave Firma empty if these rows need no PDF.")
+    if not items and not problems and not skipped:
         problems.append(f'{path.name}: "{LIST_SHEET}" sheet is empty')
-    return items, problems
+    return items, problems, skipped
 
 
 def read_results_index(path: Path) -> tuple[dict[str, list[dict]], list[str]]:
@@ -928,7 +1089,7 @@ def read_results_index(path: Path) -> tuple[dict[str, list[dict]], list[str]]:
 
 
 def bills_base_name(pdf: Path) -> str:
-    """The name from the Received sheet, stored in the PDF metadata when the
+    """The name built by split, stored in the PDF metadata when the
     file was saved. Files without it are taken under their full name, so a
     trailing number such as a date is never mistaken for the page count."""
     try:
@@ -951,37 +1112,37 @@ def existing_bills(bills_dir: Path) -> tuple[dict[str, Path], list[str]]:
 
 
 def check_split_inputs(results_path: Path, input_dir: Path, bills_dir: Path):
-    """Validate everything before touching any PDF. Returns (plan, problems).
-    The list comes from the Received sheet and is matched against the Results
+    """Validate everything before touching any PDF. Returns (plan, problems, skipped).
+    The list comes from the daily sheet and is matched against the Results
     sheet of the same workbook only."""
-    items, problems = read_list(results_path)
+    items, problems, skipped = read_list(results_path)
     index, res_problems = read_results_index(results_path)
     problems += res_problems
     _, bill_problems = existing_bills(bills_dir)
     problems += bill_problems
     plan = []
     if res_problems:
-        return plan, problems
+        return plan, problems, skipped
     for n, kayit, name in items:
         hits = index.get(kayit, [])
         if not hits:
-            problems.append(f"Received row {n}: Kayit {kayit} not found in the Results sheet")
+            problems.append(f"{LIST_SHEET} row {n}: Kayit {kayit} not found in the Results sheet")
         elif len(hits) > 1:
             where = ", ".join(f"{h['file']} p.{h['page']}" for h in hits)
-            problems.append(f"Received row {n}: Kayit {kayit} found more than once in the Results sheet ({where})")
+            problems.append(f"{LIST_SHEET} row {n}: Kayit {kayit} found more than once in the Results sheet ({where})")
         else:
             h = hits[0]
             src = input_dir / str(h["folder"]) / str(h["file"])
             try:
                 page = int(h["page"])
             except (TypeError, ValueError):
-                problems.append(f"Received row {n}: Kayit {kayit} has no check page in results")
+                problems.append(f"{LIST_SHEET} row {n}: Kayit {kayit} has no check page in results")
                 continue
             if not src.exists():
-                problems.append(f"Received row {n}: Kayit {kayit}: source file {src} not found")
+                problems.append(f"{LIST_SHEET} row {n}: Kayit {kayit}: source file {src} not found")
                 continue
             plan.append({"kayit": kayit, "name": BAD_FILENAME_CHARS.sub("_", name), "src": src, "page": page})
-    return plan, problems
+    return plan, problems, skipped
 
 
 def read_kayit_meta(doc: pymupdf.Document) -> list[str]:
@@ -1016,7 +1177,7 @@ def cmd_split(args) -> None:
             problems.append(f"{results_path} not found")
         if not problems:
             print(f"Results: {results_path}")
-            plan, problems = check_split_inputs(results_path, input_dir, bills_dir)
+            plan, problems, skipped = check_split_inputs(results_path, input_dir, bills_dir)
         if not problems:
             break
         print(f"\n{len(problems)} problem(s) must be fixed before any PDF is changed:")
@@ -1077,13 +1238,17 @@ def cmd_split(args) -> None:
         extra = f", {skipped} skipped (already in file)" if skipped else ""
         print(f"  {name}: {added} added{extra}")
     print(f"Total: {sum(r[1] for r in report)} added, {sum(r[2] for r in report)} skipped")
+    if skipped:
+        print(f"\n{len(skipped)} row(s) have an empty Firma in the mapping (no PDF):")
+        for n, kayit, what in skipped:
+            print(f"  {LIST_SHEET} row {n}: Kayit {kayit} ({what})")
 
 
 def _parse_split(argv: list[str], prog: str) -> argparse.Namespace:
     ap = argparse.ArgumentParser(prog=prog,
-                                 description="Copy the checks listed in the Received sheet of a results "
-                                             "workbook into one PDF per file name.")
-    ap.add_argument("--results", help=f"workbook with Results and Received sheets (default: {SPLIT_WORKBOOK} in --out)")
+                                 description="Copy the checks listed in the daily sheet of a results workbook into "
+                                             "one PDF per name (Firma - transport - Yer - material - date; Firma and Yer from the mapping sheet).")
+    ap.add_argument("--results", help=f"workbook with Results and daily sheets (default: {SPLIT_WORKBOOK} in --out)")
     ap.add_argument("--input-dir", default=str(DEFAULT_INPUT_DIR), help="folder with the scanned PDFs")
     ap.add_argument("--out", default=str(DEFAULT_OUTPUT_DIR), help="output folder (PDFs go to its bills subfolder)")
     return ap.parse_args(argv)
