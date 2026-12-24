@@ -35,7 +35,7 @@ from scanned PDFs into an Excel workbook, and splits received checks into one PD
 | Shortcut    | What it does |
 |-------------|--------------|
 | `read.bat`  | Reads every PDF in `Documents\weighbridge\scans` and writes `results-YYYY-MM-DD.xlsx` to `Documents\weighbridge`. |
-| `split.bat` | Copies the checks listed in the *daily* sheet of `check-split.xlsx` into `Documents\weighbridge\bills`, one PDF per `<Firma> - <Cevahir / Dis Nakliye> - <Yer> - <Material> - <YYYYMMDD>`. Firma and Yer come from the *mapping* sheet (Supplier + Loading Point → Firma, Yer; an empty Yer is left out), read from `check-split.xlsx` if it has one, otherwise from `mapping.xlsx` (created on first run). Empty Firma = no PDF for those rows; an unknown pair stops split before any PDF changes. |
+| `split.bat` | For every row of the *daily* sheet of `check-split.xlsx`, finds the Kayıt no's check page in the *Results* sheet and puts it into `Documents\weighbridge\bills\<column N> - <pages>.pdf`, in daily-sheet order. Every file named in the daily sheet is rebuilt from scratch; other files are left alone. Any problem (Kayıt not in Results, no check page, missing scan, empty name) stops split before a PDF changes. |
 | `merge.bat` | Asks for a folder, joins daily PDFs `<name> - YYYYMMDD - <pages>.pdf` with the same name into `<name> - <first>-<last> - <total pages>.pdf` and moves the daily files to its `daily` subfolder. Running again appends new daily files. |
 | `train.bat` | Rebuilds the digit model `src/weighbridge/digit_templates.npz` (maintainer only; commit the result). |
 
